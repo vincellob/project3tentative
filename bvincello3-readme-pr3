@@ -1,0 +1,82 @@
+# Bryan Vincello Project 3 IPC - Inter-Process Communication
+
+This is the README for Bryan Vincello's (bvincello3) implementation for CS6200 Project 3: IPC - Inter-Process Communication
+
+## Part 1 Proxy Server
+
+The purpose of this project is to transform the existing GetFile server into a functional web proxy capable of retrieving files from remote web servers instead of local storage. The proxy acts as an intermediary between clients and the target web server, forwarding requests and returning the retrieved responses. This required replacing the server’s local file retrieval logic with network-based fetching implemented through libcurl’s Easy API. The proxy must handle multiple simultaneous client requests efficiently using the existing boss-worker threading model, and correctly handle success and error response codes from the web server.
+
+### Implementation
+
+This portion was implemented using libcurl API overview (https://curl.se/libcurl/c/) and Hack This Site Beginner Guide to LibCurl (https://www.hackthissite.org/articles/read/1078).
+
+This implementation was developed using libcurl’s Easy Interface for HTTP communication. The core logic is contained within `handle_with_curl()`, which constructs a complete URL by concatenating the base server address with the requested file path. A `CURL` handle is initialized with `curl_easy_init()` and configured using `curl_easy_setopt()` for options such as `CURLOPT_URL`, `CURLOPT_WRITEFUNCTION`, and `CURLOPT_WRITEDATA`. The function `WriteMemoryCallback()` dynamically expands a memory buffer using `realloc()` as chunks of data are streamed from the remote server. After invoking `curl_easy_perform()`, the function retrieves the HTTP response code using `curl_easy_getinfo()` and transmits the appropriate header and file data back to the client through `gfs_sendheader()` and `gfs_send()` provided by the GetFile library. Error handling covers failed connections, missing files `(404)`, and other response codes, sending `GF_FILE_NOT_FOUND` or `GF_ERROR` accordingly.
+
+### Flow Diagram
+![Alt text](diagrams/libcurl_flow.png)
+
+Write Memory Callback:
+```
+static size_t WriteMemoryCallback(void *contents, size_t size, size_t nmemb, void *data) {}
+```
+
+Setting options for curl:
+```c
+    curl_easy_setopt(curl, CURLOPT_URL, fullpath);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
+```
+
+The proxy was tested using the `ipcstress.py` found in `6200-tools`.
+
+## Part 2 Shared Memory IPC
+
+The purpose of this phase was to implement efficient communication between the web proxy and a local cache process using shared memory.
+
+The proxy owns and manages the data channel, which is implemented using POSIX shared memory segments. Each segment acts as a temporary data buffer for transferring cached file contents between processes. The cache daemon owns the command channel, implemented via POSIX message queues, which handles all cache lookup and control messages.
+
+### Implementation
+
+This portion was implemented using Structure Pointer in C (geeksforgeeks.org), Thread Management Functions in C (geeksforgeeks.org), POSIX Threads (https://hpc-tutorials.llnl.gov/posix/), Priority Readers and Writers example provided by CS6200, The Geek Stuff Linux Signals (https://www.thegeekstuff.com/2012/03/catch-signals-sample-c-code/), HackMD Introduction to POSIX IPC (https://hackmd.io/@tdHunoNrTn-bGXOx_ctBNA/SJWtHnPfh), GeeksForGeeks POSIX shared-memory API (https://www.geeksforgeeks.org/linux-unix/posix-shared-memory-api/#), CS6200 Lecture P3L3, and Input-output system calls (geeksforgeeks.org).
+
+This implementation uses POSIX IPC API and is organized around two distinct channels: a command channel implemented with POSIX message queues and a data channel implemented with POSIX shared memory segments. The proxy side is responsible for creating and destroying data-channel objects, while the cache daemon owns and services the command channel. In the proxy the segment pool is created via `seg_init()`, and each worker uses `shm_open()` and `ftruncate()` to create a per-request shared memory region sized to `SEGMENT_SIZE + sizeof(segment)`. The proxy maps that region with `mmap()` and then invokes `post_request()` to publish a command into the message queue describing the shared-memory name, segment size, and requested file path. The cache reads commands from the message queue using `mq_open()` / `mq_receive()` inside `fetch_request()` and turns each incoming command into a request structure that a pool of cache worker threads will consume.
+
+POSIX IPC was chosen deliberately over System V interfaces. POSIX provides `shm_open()`/`mmap()` for flexible-size memory regions and `mqd_t` message queue APIs that are easier to configure at runtime. This design allows a semaphore per shared-memory segment embedded inside the flexible-array structure segment so that the semaphore's lifetime are tied to the segment memory mapped into both processes.
+
+Message queues were chosen for the command channel instead of pipes or sockets because they provide kernel-buffered messages with message boundaries and configurable maximum message sizes. `mq_send()` and `mq_receive()` are used so the proxy can automically deliver a compact command that contains the segment identifier and the path to fetch; the cache can then read exactly one command at a time. Message queues provide a clean decoupling where the proxy may `post_request()` and continue, while the cache's `fetch_request()` blocks on the queue until work is available. The message queue also centralizes the control channel to a single name `(REQUEST_QUEUE)` which can then be cleaned up `(mq_unlink())`.
+
+On the cache side, `main()` creates a message queue sized via `mq_attr` so messages can carry the request contents. A loop calls `fetch_request()` which uses `mq_receive()` to obtain a complete message. That request is enqueued into an in-process `steque_t` request queue and signaled with the `queue_cond`/`queue_mutex` pair to wake worker threads. Each worker pops a request from `req_queue`, opens the shared memory, `ftruncate()`s and `mmap()`s it, and initializes the writer semaphore. The worker uses `simplecache_get(req->file)` to obtain an open file descriptor to the cached item. If no cache entry exists, the worker sets `seg_ptr->length = -1` and `sem_post(&seg_ptr->read)` to immediately inform the proxy. Otherwise, the worker uses `fstat()` on the cache file to determine `st.st_size`, writes that into `seg_ptr->length`, and `sem_post(&seg_ptr->read)` to notify the proxy that the first chunk is available. The worker then iterates reading chunks from the cache file with `pread()` into `seg_ptr->buffer`, signaling the proxy via `sem_post(&seg_ptr->read)` and waiting for `sem_wait(&seg_ptr->write)` before overwriting the buffer for the next chunk.
+
+
+### Flow Diagram
+![Alt text](diagrams/IPC_flow.png)
+
+The IPC implementation was tested using the `ipcstress.py` found in `6200-tools`.
+
+The `ipcstress.py` script was used to evaluate the performance of the shared memory IPC between the proxy and cache. It tracked CPU usage, request throughput, and data transfer rates, highlighting any potential bottlenecks or deadlocks in the shared memory handling.
+
+## References
+Structure Pointer in C (geeksforgeeks.org)
+
+Thread Management Functions in C (geeksforgeeks.org)
+
+POSIX Threads (https://hpc-tutorials.llnl.gov/posix/)
+
+Priority Readers and Writers example provided by CS6200
+
+The Geek Stuff Linux Signals (https://www.thegeekstuff.com/2012/03/catch-signals-sample-c-code/)
+
+libcurl API overview (https://curl.se/libcurl/c/)
+
+Hack This Site Beginner Guide to LibCurl (https://www.hackthissite.org/articles/read/1078)
+
+HackMD Introduction to POSIX IPC (https://hackmd.io/@tdHunoNrTn-bGXOx_ctBNA/SJWtHnPfh)
+
+GeeksForGeeks POSIX shared-memory API (https://www.geeksforgeeks.org/linux-unix/posix-shared-memory-api/#)
+
+CS6200 Lecture P3L3
+
+Input-output system calls (geeksforgeeks.org)
+
+6200-tools
